@@ -47,16 +47,22 @@ export class VaporEngine {
   private airflowDeg = 42; // 15..65 deg
   private coilHeat = 0; // 0..1
   private currentSkin: ModSkin = getSkinById('obsidian-carbon');
+  private skinLedRgb: [number, number, number] = hexToRgbNorm('#00f0ff');
   private currentColor: VaporColor = getVaporColorById('electric-cyan');
 
-  // Sparks accumulation (batched so React only updates every ~0.5s when earning sparks)
+  // Sparks accumulation (flushed ONLY after firing stops so React never re-renders mid-smoke!)
   private sparkBuffer = 0;
-  private sparkFlushTimer = 0;
+
+  // Dynamic FPS governor
+  private avgDt = 0.0166;
+  private lowLoadActive = false;
 
   // Direct DOM refs for 60fps zero-React-rerender HUD thermal ring & temp text
   private thermalRingEl: SVGCircleElement | null = null;
   private thermalCircumference = 251.327;
   private tempReadoutEl: HTMLElement | null = null;
+  private lastTempRounded = -1;
+  private lastRingOffset = -1;
 
   // Touch slicing pointers
   private activePointers = new Map<number, PointerTrack>();
@@ -203,6 +209,15 @@ export class VaporEngine {
       }
     } else {
       this.audio.stopFire(this.coilHeat);
+      this.flushSparks();
+    }
+  }
+
+  private flushSparks(): void {
+    if (this.sparkBuffer >= 1) {
+      const whole = Math.floor(this.sparkBuffer);
+      this.sparkBuffer -= whole;
+      this.callbacks.onSparksEarned?.(whole);
     }
   }
 
@@ -226,8 +241,9 @@ export class VaporEngine {
 
   public setSkin(skinId: SkinId): void {
     this.currentSkin = getSkinById(skinId);
+    this.skinLedRgb = hexToRgbNorm(this.currentSkin.ledHex);
     this.modRenderer.setSkin(this.currentSkin);
-    this.solver.setAmbientGlow(hexToRgbNorm(this.currentSkin.ledHex), 0.28 + this.coilHeat * 0.7);
+    this.solver.setAmbientGlow(this.skinLedRgb, 0.28 + this.coilHeat * 0.7);
     this.audio.playDialClick();
   }
 
@@ -311,29 +327,42 @@ export class VaporEngine {
     // 4. Update procedural ASMR audio & haptics
     this.audio.update(dt, this.wattage, this.coilHeat, this.airflowDeg);
 
-    // 5. Update fluid ambient glow & step Navier-Stokes GPU solver
-    this.solver.setAmbientGlow(hexToRgbNorm(this.currentSkin.ledHex), 0.22 + this.coilHeat * 0.85);
+    // 5. Dynamic FPS governor — keep mid-range Android GPUs locked at silky 60fps
+    this.avgDt = this.avgDt * 0.94 + dt * 0.06;
+    if (!this.lowLoadActive && this.avgDt > 0.021) {
+      this.lowLoadActive = true;
+      this.solver.setPerformanceMode(true);
+    } else if (this.lowLoadActive && this.avgDt < 0.0175) {
+      this.lowLoadActive = false;
+      this.solver.setPerformanceMode(false);
+    }
+
+    // 6. Update fluid ambient glow (using cached RGB — zero per-frame allocations) & step solver
+    this.solver.setAmbientGlow(this.skinLedRgb, 0.22 + this.coilHeat * 0.85);
     this.solver.step(dt);
 
-    // 6. Render 3D Hardware Mod overlay
+    // 7. Render 3D Hardware Mod overlay
     this.modRenderer.render(this.elapsed, dt, this.wattage, this.coilHeat, tempC);
 
-    // 7. Direct DOM updates for 60fps SVG thermal ring (zero React re-renders!)
+    // 8. Direct DOM updates only when values visually change (zero React re-renders!)
     if (this.thermalRingEl) {
-      const offset = this.thermalCircumference * (1 - this.coilHeat);
-      this.thermalRingEl.style.strokeDashoffset = `${offset.toFixed(1)}`;
+      const offset = Math.round(this.thermalCircumference * (1 - this.coilHeat) * 2) / 2;
+      if (offset !== this.lastRingOffset) {
+        this.lastRingOffset = offset;
+        this.thermalRingEl.style.strokeDashoffset = `${offset}`;
+      }
     }
     if (this.tempReadoutEl) {
-      this.tempReadoutEl.textContent = `${Math.round(tempC)}°C`;
+      const roundedTemp = Math.round(tempC);
+      if (roundedTemp !== this.lastTempRounded) {
+        this.lastTempRounded = roundedTemp;
+        this.tempReadoutEl.textContent = `${roundedTemp}°C`;
+      }
     }
 
-    // 8. Batched spark notifications (at most ~2x/sec only when sparks were earned)
-    this.sparkFlushTimer += dt;
-    if (this.sparkFlushTimer >= 0.45 && this.sparkBuffer >= 1) {
-      const whole = Math.floor(this.sparkBuffer);
-      this.sparkBuffer -= whole;
-      this.sparkFlushTimer = 0;
-      this.callbacks.onSparksEarned?.(whole);
+    // 9. Flush sparks only when idle (never mid-smoke) so React/storage never hitch during firing
+    if (!this.isFiring && this.sparkBuffer >= 1) {
+      this.flushSparks();
     }
   }
 

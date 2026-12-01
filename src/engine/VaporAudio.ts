@@ -20,6 +20,8 @@ export class VaporAudio {
   private sizzleFilter: BiquadFilterNode | null = null;
   private airflowGain: GainNode | null = null;
   private airflowFilter: BiquadFilterNode | null = null;
+  private cachedWhiteNoise: AudioBuffer | null = null;
+  private cachedPinkNoise: AudioBuffer | null = null;
 
   // Mic blow analyser
   private micStream: MediaStream | null = null;
@@ -87,9 +89,12 @@ export class VaporAudio {
     if (!this.ctx || !this.masterGain) return;
     const ctx = this.ctx;
 
+    this.cachedPinkNoise = this.createNoiseBuffer(ctx, 'pink');
+    this.cachedWhiteNoise = this.createNoiseBuffer(ctx, 'white');
+
     // 1. Coil Sizzle loop
     const pinkSource = ctx.createBufferSource();
-    pinkSource.buffer = this.createNoiseBuffer(ctx, 'pink');
+    pinkSource.buffer = this.cachedPinkNoise;
     pinkSource.loop = true;
 
     this.sizzleFilter = ctx.createBiquadFilter();
@@ -107,7 +112,7 @@ export class VaporAudio {
 
     // 2. Smooth Airflow Whoosh loop
     const whiteSource = ctx.createBufferSource();
-    whiteSource.buffer = this.createNoiseBuffer(ctx, 'white');
+    whiteSource.buffer = this.cachedWhiteNoise;
     whiteSource.loop = true;
 
     this.airflowFilter = ctx.createBiquadFilter();
@@ -172,19 +177,19 @@ export class VaporAudio {
       const airflowFreq = 1350 - ((airflowDeg - 15) / 50) * 780;
       this.airflowFilter.frequency.setTargetAtTime(airflowFreq, now, 0.06);
 
-      // Randomized high-frequency ASMR coil crackle micro-pops
+      // Randomized high-frequency ASMR coil crackle micro-pops (throttled for mobile audio thread)
       this.popCooldown -= dt;
-      if (!this.muted && this.popCooldown <= 0 && coilHeat > 0.08) {
+      if (!this.muted && this.popCooldown <= 0 && coilHeat > 0.1) {
         this.playCracklePop(coilHeat * power);
-        this.popCooldown = 0.028 + Math.random() * (0.11 - coilHeat * 0.06);
+        this.popCooldown = 0.065 + Math.random() * (0.12 - coilHeat * 0.05);
       }
     }
 
-    // Synchronized subtle pulsing coil haptics while firing
+    // Gentle synchronized pulsing haptics (throttled so Capacitor bridge never causes jank)
     this.hapticCooldown -= dt;
     if (this.hapticCooldown <= 0) {
-      this.triggerHaptic(coilHeat > 0.65 ? 'medium' : 'light');
-      this.hapticCooldown = Math.max(0.085, 0.18 - coilHeat * 0.09);
+      this.triggerHaptic(coilHeat > 0.7 ? 'medium' : 'light');
+      this.hapticCooldown = 0.24;
     }
   }
 
@@ -210,14 +215,14 @@ export class VaporAudio {
     osc.stop(now + 0.018);
   }
 
-  /** Authentic post-fire air-purge hiss when releasing the fire button */
+  /** Authentic post-fire air-purge hiss using pre-cached noise buffer (zero GC stall) */
   private playPostFireHiss(coilHeat: number): void {
     const ctx = this.ensureContext();
-    if (!ctx || !this.masterGain) return;
+    if (!ctx || !this.masterGain || !this.cachedWhiteNoise) return;
     const now = ctx.currentTime;
 
     const source = ctx.createBufferSource();
-    source.buffer = this.createNoiseBuffer(ctx, 'white');
+    source.buffer = this.cachedWhiteNoise;
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'highpass';

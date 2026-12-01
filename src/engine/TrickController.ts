@@ -32,6 +32,7 @@ export class TrickController {
   private activeTrick: TrickId = 'cloud';
   private ringCooldown = 0;
   private pendingSecondHaloTimer = -1;
+  private colorScratch: [number, number, number] = [1, 1, 1];
   private pendingHaloContext: {
     x: number;
     y: number;
@@ -51,9 +52,15 @@ export class TrickController {
   public resolveColor(color: VaporColor, time: number, intensity = 1): [number, number, number] {
     if (color.chromatic) {
       const [r, g, b] = hslToRgb(time * 0.22, 0.92, 0.58);
-      return [r * intensity, g * intensity, b * intensity];
+      this.colorScratch[0] = r * intensity;
+      this.colorScratch[1] = g * intensity;
+      this.colorScratch[2] = b * intensity;
+      return this.colorScratch;
     }
-    return [color.rgb[0] * intensity, color.rgb[1] * intensity, color.rgb[2] * intensity];
+    this.colorScratch[0] = color.rgb[0] * intensity;
+    this.colorScratch[1] = color.rgb[1] * intensity;
+    this.colorScratch[2] = color.rgb[2] * intensity;
+    return this.colorScratch;
   }
 
   /**
@@ -87,12 +94,13 @@ export class TrickController {
         rgb,
         255 * power
       );
-      // Queue faster inner halo 140ms later
+      // Queue faster inner halo 140ms later (copy color values so scratch buffer isn't overwritten)
+      const secondRgb = this.resolveColor(ctx.color, ctx.time + 0.35, 1.05 + power * 0.45);
       this.pendingSecondHaloTimer = 0.14;
       this.pendingHaloContext = {
         x: ctx.nozzleX,
         y: ctx.nozzleY + 0.032,
-        color: this.resolveColor(ctx.color, ctx.time + 0.35, 1.05 + power * 0.45),
+        color: [secondRgb[0], secondRgb[1], secondRgb[2]],
         power
       };
       this.ringCooldown = 0.52;
@@ -137,43 +145,22 @@ export class TrickController {
     const spreadRad = ((ctx.airflowDeg * Math.PI) / 180) * 0.5;
 
     if (this.activeTrick === 'cloud') {
-      // Volumetric Cloud Beast plume
-      const rgb = this.resolveColor(ctx.color, ctx.time, (0.36 + power * 0.45) * heatBoost);
-      const jitterAngle = (Math.sin(ctx.time * 23.0) * 0.55 + (Math.random() - 0.5) * 0.9) * spreadRad;
-      const speed = (210 + ctx.wattage * 1.45) * heatBoost;
+      // Single rich volumetric Cloud Beast plume (eliminates triple FBO passes on mobile!)
+      const rgb = this.resolveColor(ctx.color, ctx.time, (0.44 + power * 0.48) * heatBoost);
+      const jitterAngle = (Math.sin(ctx.time * 19.0) * 0.6 + (Math.random() - 0.5) * 0.85) * spreadRad;
+      const speed = (215 + ctx.wattage * 1.45) * heatBoost;
       const dx = Math.sin(jitterAngle) * speed;
       const dy = Math.cos(jitterAngle) * speed;
-      const radius = 0.0022 + (ctx.airflowDeg / 65) * 0.0034;
+      const radius = 0.0028 + (ctx.airflowDeg / 65) * 0.0046;
 
       solver.splat(
-        ctx.nozzleX + (Math.random() - 0.5) * 0.014,
+        ctx.nozzleX + (Math.random() - 0.5) * 0.016,
         ctx.nozzleY,
         dx,
         dy,
         rgb,
         radius
       );
-
-      // Secondary flanking micro-plumes on wide DTL airflow
-      if (ctx.airflowDeg > 35) {
-        const sideColor: [number, number, number] = [rgb[0] * 0.55, rgb[1] * 0.55, rgb[2] * 0.55];
-        solver.splat(
-          ctx.nozzleX - 0.015,
-          ctx.nozzleY + 0.008,
-          dx - 42,
-          dy * 0.85,
-          sideColor,
-          radius * 0.75
-        );
-        solver.splat(
-          ctx.nozzleX + 0.015,
-          ctx.nozzleY + 0.008,
-          dx + 42,
-          dy * 0.85,
-          sideColor,
-          radius * 0.75
-        );
-      }
     } else if (this.activeTrick === 'oring' && this.ringCooldown <= 0) {
       const rgb = this.resolveColor(ctx.color, ctx.time, 0.9 + power * 0.4);
       solver.splatRing(
@@ -190,23 +177,21 @@ export class TrickController {
       const res = this.onFirePress(solver, ctx);
       firedRing = res.firedRing;
     } else if (this.activeTrick === 'tornado') {
-      // Emit dense feed plume from nozzle + spin localized vortex funnel in center
-      const rgb = this.resolveColor(ctx.color, ctx.time, (0.38 + power * 0.4) * heatBoost);
-      const orbitX = Math.cos(ctx.time * 14.0) * 0.025;
+      // Emit dense feed plume + 2 streamlined vortex tiers for locked 60fps on mobile
+      const rgb = this.resolveColor(ctx.color, ctx.time, (0.42 + power * 0.42) * heatBoost);
+      const orbitX = Math.cos(ctx.time * 14.0) * 0.024;
       solver.splat(
         ctx.nozzleX + orbitX,
         ctx.nozzleY + 0.01,
-        Math.sin(ctx.time * 14.0) * 140,
+        Math.sin(ctx.time * 14.0) * 145,
         (240 + ctx.wattage * 1.1) * heatBoost,
         rgb,
-        0.0032
+        0.0036
       );
 
-      // Multi-tier tornado vortex column rising through center of stage
-      const swirlPower = (165 + ctx.wattage * 0.9) * heatBoost;
-      solver.splatVortex(0.5, 0.34, 0.016, swirlPower, 130 * heatBoost);
-      solver.splatVortex(0.5 + Math.sin(ctx.time * 4.5) * 0.018, 0.52, 0.024, swirlPower * 1.15, 115 * heatBoost);
-      solver.splatVortex(0.5 - Math.sin(ctx.time * 3.8) * 0.022, 0.68, 0.032, swirlPower * 0.95, 85 * heatBoost);
+      const swirlPower = (175 + ctx.wattage * 0.95) * heatBoost;
+      solver.splatVortex(0.5, 0.38, 0.022, swirlPower, 135 * heatBoost);
+      solver.splatVortex(0.5 + Math.sin(ctx.time * 4.2) * 0.018, 0.62, 0.032, swirlPower * 1.1, 105 * heatBoost);
     }
 
     return { firedRing };

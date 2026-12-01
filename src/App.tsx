@@ -38,9 +38,17 @@ export const App: React.FC = () => {
     }, 2400);
   }, []);
 
-  // Persist profile changes
+  // Debounced profile persistence so localStorage never blocks the main thread during smoke
   useEffect(() => {
-    adManager.saveProgress(progress);
+    const timer = window.setTimeout(() => {
+      adManager.saveProgress(progress);
+    }, 1500);
+    const flushNow = () => adManager.saveProgress(progress);
+    window.addEventListener('pagehide', flushNow);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pagehide', flushNow);
+    };
   }, [progress]);
 
   // Boot standalone 60fps VaporEngine once

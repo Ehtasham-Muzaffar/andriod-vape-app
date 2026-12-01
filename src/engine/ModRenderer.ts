@@ -22,11 +22,16 @@ export class ModRenderer {
   private airflowRing!: THREE.Mesh;
   private ledLight!: THREE.PointLight;
 
-  // Dynamic OLED readout
+  // Dynamic OLED readout (throttled GPU uploads for locked 60fps mobile)
   private oledCanvas: HTMLCanvasElement;
   private oledCtx: CanvasRenderingContext2D;
   private oledTexture: THREE.CanvasTexture;
   private lastOledKey = '';
+  private oledCooldown = 0;
+
+  // Cached nozzle screen UV (recomputed only on resize, zero per-frame allocations)
+  private nozzleScratch = new THREE.Vector3();
+  private cachedNozzleUV = { x: 0.5, y: 0.34 };
 
   // Procedural skin materials cache
   private skinMaterials = new Map<string, THREE.Material>();
@@ -49,7 +54,7 @@ export class ModRenderer {
       antialias: true,
       powerPreference: 'high-performance'
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.2;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -263,18 +268,19 @@ export class ModRenderer {
       })
     );
 
+    // Frosted Quartz: reflective translucent glass without expensive Three.js transmission pass
     this.skinMaterials.set(
       'quartz',
       new THREE.MeshPhysicalMaterial({
         color: 0xdbe7f5,
-        metalness: 0.05,
-        roughness: 0.2,
-        transmission: 0.72,
+        metalness: 0.12,
+        roughness: 0.18,
         transparent: true,
-        opacity: 0.72,
-        ior: 1.48,
-        thickness: 0.65,
-        clearcoat: 0.8
+        opacity: 0.52,
+        clearcoat: 0.9,
+        clearcoatRoughness: 0.1,
+        envMapIntensity: 1.6,
+        depthWrite: false
       })
     );
 
@@ -424,15 +430,15 @@ export class ModRenderer {
     this.modGroup.add(this.airflowRing);
     this.trimMeshes.push(this.airflowRing);
 
-    // Glass tank chamber
-    const glassMat = new THREE.MeshPhysicalMaterial({
+    // Glass tank chamber (reflective transparent glass — zero extra transmission render pass!)
+    const glassMat = new THREE.MeshStandardMaterial({
       color: 0xe6f2ff,
-      metalness: 0.05,
+      metalness: 0.22,
       roughness: 0.08,
-      transmission: 0.86,
       transparent: true,
-      opacity: 0.42,
-      ior: 1.5
+      opacity: 0.28,
+      envMapIntensity: 1.8,
+      depthWrite: false
     });
     const tankGlass = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.36, 32), glassMat);
     tankGlass.position.set(0, 1.18, 0);
@@ -504,8 +510,9 @@ export class ModRenderer {
     coilHeat: number,
     oledHex: string
   ): void {
-    const heatBucket = Math.round(coilHeat * 20);
-    const key = `${wattage}-${ohm}-${Math.round(tempC)}-${heatBucket}-${oledHex}`;
+    const heatBucket = Math.round(coilHeat * 12);
+    const tempStep = Math.round(tempC / 5) * 5;
+    const key = `${wattage}-${ohm}-${tempStep}-${heatBucket}-${oledHex}`;
     if (key === this.lastOledKey) return;
     this.lastOledKey = key;
 
@@ -571,17 +578,19 @@ export class ModRenderer {
     this.camera.position.z = isPortrait ? 6.6 : 5.4;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+
+    // Recompute cached nozzle UV cleanly on resize
+    this.modGroup.updateMatrixWorld(true);
+    this.nozzleScratch.set(0, 1.72, 0);
+    this.modGroup.localToWorld(this.nozzleScratch);
+    this.nozzleScratch.project(this.camera);
+    this.cachedNozzleUV.x = THREE.MathUtils.clamp(this.nozzleScratch.x * 0.5 + 0.5, 0.15, 0.85);
+    this.cachedNozzleUV.y = THREE.MathUtils.clamp(this.nozzleScratch.y * 0.5 + 0.5, 0.12, 0.45);
   }
 
-  /** Returns normalized UV (0..1, 0=bottom) of the 3D drip-tip nozzle on screen */
+  /** Returns cached normalized UV (0..1, 0=bottom) of the 3D drip-tip nozzle on screen */
   public getNozzleScreenUV(): { x: number; y: number } {
-    const tipWorld = new THREE.Vector3(0, 1.72, 0);
-    this.modGroup.localToWorld(tipWorld);
-    tipWorld.project(this.camera);
-    return {
-      x: THREE.MathUtils.clamp(tipWorld.x * 0.5 + 0.5, 0.15, 0.85),
-      y: THREE.MathUtils.clamp(tipWorld.y * 0.5 + 0.5, 0.12, 0.45)
-    };
+    return this.cachedNozzleUV;
   }
 
   public render(time: number, dt: number, wattage: number, coilHeat: number, tempC: number): void {
@@ -607,8 +616,12 @@ export class ModRenderer {
     this.plasmaUniforms.uTime.value = time;
     this.plasmaUniforms.uHeat.value = coilHeat;
 
-    // Update dynamic OLED texture
-    this.updateOled(wattage, 0.18, tempC, coilHeat, this.currentSkin.oledHex);
+    // Throttle OLED Canvas2D texture uploads to ~8Hz so GPU never stalls during firing
+    this.oledCooldown -= dt;
+    if (this.oledCooldown <= 0) {
+      this.oledCooldown = 0.12;
+      this.updateOled(wattage, 0.18, tempC, coilHeat, this.currentSkin.oledHex);
+    }
 
     this.renderer.render(this.scene, this.camera);
   }
